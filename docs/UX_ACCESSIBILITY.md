@@ -11,9 +11,10 @@ Audiobook / teleprompter — primary action is listen, not chat.
 - Visible focus always; respect `prefers-reduced-motion`
 
 ## Acceptance checklist
-- Keyboard-only operation
+- Keyboard-only operation (`Alt+Space` play/pause, `Alt+N/P` next/prev, `Esc` barge-in)
 - Accessible names on controls
-- `aria-live` audio status
+- `aria-live` audio / job status
 - Color never sole meaning carrier
-- Zoom-safe layout
-- Manual NVDA pass on Windows
+- Zoom-safe layout / text scaling
+- Local vs cloud privacy toggle explained in plain language
+- Manual NVDA pass on Windows (see ACCESSIBILITY_REPORT.md)

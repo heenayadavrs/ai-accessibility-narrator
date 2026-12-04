@@ -1074,3 +1074,25 @@ button:active:not(:disabled) {
     justify-content: center;
   }
 }
+
+.word-active {
+  background: var(--highlight-soft, rgba(246, 184, 74, 0.25));
+  outline: 2px solid var(--highlight, #e8a33d);
+  border-radius: 2px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}

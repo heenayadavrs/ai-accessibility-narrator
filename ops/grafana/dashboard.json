@@ -1,0 +1,42 @@
+{
+  "title": "AI Accessibility Narrator",
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "panels": [
+    {
+      "type": "timeseries",
+      "title": "Queue wait (p95)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(narrator_queue_wait_seconds_bucket[5m])) by (le))",
+          "legendFormat": "p95"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Inference time by job",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(narrator_inference_seconds_bucket[5m])) by (le, job_type))",
+          "legendFormat": "{{job_type}}"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Active sessions",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 8 },
+      "targets": [{ "expr": "narrator_active_sessions" }]
+    },
+    {
+      "type": "stat",
+      "title": "Model cache size",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 8 },
+      "targets": [{ "expr": "narrator_jobs" }]
+    }
+  ]
+}

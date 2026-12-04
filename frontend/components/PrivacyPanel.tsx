@@ -1,11 +1,26 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { fetchHealth, type HealthResponse } from "@/lib/api";
+import {
+  fetchHealth,
+  getPreferredMode,
+  setPreferredMode,
+  type HealthResponse,
+  type InferenceMode,
+} from "@/lib/api";
 
-export function PrivacyPanel() {
+type Props = {
+  onModeChange?: (mode: InferenceMode) => void;
+};
+
+export function PrivacyPanel({ onModeChange }: Props) {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [mode, setMode] = useState<InferenceMode>("local");
+
+  useEffect(() => {
+    setMode(getPreferredMode());
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -34,32 +49,36 @@ export function PrivacyPanel() {
     };
   }, []);
 
-  const isLocal = health?.runtime === "local" && health?.privacy_mode === "local";
+  function toggleMode() {
+    const next: InferenceMode = mode === "local" ? "cloud" : "local";
+    setMode(next);
+    setPreferredMode(next);
+    onModeChange?.(next);
+  }
+
+  const isLocal = mode === "local";
   const readyCount = health?.models.filter((model) => model.ready).length ?? 0;
 
   return (
     <section className="privacy-panel" aria-label="Privacy and runtime status">
-      <div className="privacy-icon" aria-hidden="true">◇</div>
-      {health ? (
-        <>
-          <div>
-            <strong>{isLocal ? "Private by design" : `Runtime: ${health.runtime}`}</strong>
-            <span>
-              {isLocal
-                ? `Your image stays here · ${readyCount}/${health.models.length} engines ready`
-                : "Check your runtime configuration"}
-            </span>
-          </div>
-          <span className={isLocal ? "privacy-check ok" : "privacy-check error"} aria-hidden="true">
-            {isLocal ? "✓" : "!"}
-          </span>
-        </>
-      ) : (
-        <div>
-          <strong>{error ? "Backend offline" : "Checking privacy…"}</strong>
-          <span>{error || "Confirming the local inference path"}</span>
-        </div>
-      )}
+      <div className="privacy-icon" aria-hidden="true">
+        ◇
+      </div>
+      <div>
+        <strong>{isLocal ? "Private by design" : "Cloud mode (opt-in)"}</strong>
+        <span>
+          {isLocal
+            ? `Images stay on this machine · ${readyCount}/${health?.models.length ?? 0} engines ready`
+            : "Session may send content to the configured cloud provider API"}
+        </span>
+        <button type="button" className="fixture-link" onClick={toggleMode} aria-pressed={!isLocal}>
+          {isLocal ? "Switch to cloud (opt-in)" : "Switch to local (offline)"}
+        </button>
+      </div>
+      <span className={isLocal ? "privacy-check ok" : "privacy-check error"} aria-hidden="true">
+        {isLocal ? "✓" : "!"}
+      </span>
+      {error ? <span className="sr-only">{error}</span> : null}
     </section>
   );
 }

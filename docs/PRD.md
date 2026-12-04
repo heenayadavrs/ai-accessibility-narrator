@@ -8,10 +8,12 @@
 ## Core flows
 1. Image: drop → caption → TTS segments → synced highlight → ask → VQA → speak answer
 2. Webpage: URL → parse → ordered typed segments → audio → highlight
-3. Impairment preview: blur / reduced color / high contrast over the same content (non-clinical)
+3. PDF: page-by-page layout → selective OCR → table/chart narration with progress
+4. Screen: change-detected frames → latest-only queue → brief/detailed describe-now
+5. Impairment preview: blur / reduced color / high contrast (non-clinical)
 
 ## Functional requirements
-FR1–FR10 as defined in the master spec (upload, local caption, TTS timings, player controls, VQA, page parse, highlight, impairment preview, keyboard access, privacy status).
+FR1–FR10 from the MVP, plus queued inference, local/cloud adapters, SSRF-hardened fetch, session RAG with citations, streaming TTS timestamps, voice commands, privacy deletion, PWA shell, and resilience scenarios.
 
 ## Non-functional
-Local-first privacy, semantic accessibility, measured latency, useful errors, transparent runtime status.
+Local-first privacy (offline local mode), semantic accessibility, measured latency, error envelope `{code,message,detail}`, transparent runtime status, observability (metrics/traces).

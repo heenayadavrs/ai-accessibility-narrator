@@ -4,10 +4,11 @@
 See `data/` for image_manifest, vqa_pairs, and web_pages fixtures.
 
 ## Automated results (this workspace)
-- Backend `pytest`: **11 passed**
+- Backend `pytest`: **30+ passed** (core, SSRF hostile suite, privacy deletion, local offline, RAG, resilience)
 - Webpage order eval: W01–W04 `ok`, W05 `partial` (expected) → `reports/web_order_eval.csv`
-- Frontend axe + keyboard smoke: **2 passed** (`PLAYWRIGHT_BASE_URL=http://localhost:3001 npm run test:a11y`)
-- Live API smoke: image narration ~3.6s, VQA answer “It appears blue.”, page fixture segments ordered
+- Frontend axe + keyboard smoke: `PLAYWRIGHT_BASE_URL=http://localhost:3000 npm run test:a11y`
+- Stage latency baseline: `reports/stage_latency.json` / `reports/benchmark.md`
+- Live API smoke (v0): image narration ~3.6s, VQA “It appears blue.”, page fixture ordered
 
 ## Manual (demo gate)
 - [ ] Keyboard-only walkthrough of image + webpage flows

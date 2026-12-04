@@ -39,7 +39,7 @@ Helps blind and low-vision users — and anyone who prefers listening — make s
 
 ## Design principles
 
-- **Private by default** — captioning, VQA, OCR, and TTS run locally. Image bytes are never sent to OpenAI, Anthropic, Google, or any other inference service. Raw image data is never logged. The only outbound call is fetching a webpage URL when you ask for one.
+- **Private by default** — captioning, VQA, OCR, and TTS run locally. In local mode, image bytes are never sent to OpenAI, Anthropic, Google, or any other inference service. Raw image data is never logged. The only outbound call is fetching a webpage URL when you ask for one. Cloud mode is an explicit opt-in on the privacy panel.
 - **Honest descriptions** — uses hedged wording (“appears”, “may”, “I can’t determine”) when unsure; reports parser problems instead of guessing.
 - **Accessible first** — semantic HTML, full keyboard navigation, accessible names on every control, no colour-only state, respects `prefers-reduced-motion`.
 - **Not a chatbot** — narration is primary; the question box is secondary and session-scoped.
@@ -53,7 +53,7 @@ Helps blind and low-vision users — and anyone who prefers listening — make s
 - Webpage URL / local fixtures → semantic segments → read-along
 - Playback speed, previous / next, and live status (“Playing section 3 of 12”)
 - Impairments preview (educational, non-clinical)
-- Privacy status panel reporting local runtime
+- Privacy status panel reporting local runtime (with optional cloud toggle)
 
 ---
 
@@ -73,7 +73,7 @@ flowchart LR
         OCR["Tesseract OCR"]
         Web["Page extractor"]
         TTS["Piper TTS"]
-        DB[("SQLite")]
+        DB[("Postgres / SQLite")]
         Media["/media WAVs"]
     end
 
@@ -89,27 +89,33 @@ flowchart LR
     Player --> Media
 ```
 
+Compose uses **Postgres + Redis + MinIO**. Native / test runs can use **SQLite** (and an in-memory queue when Redis is unavailable).
+
 ### Stack
 
 | Layer | Tech | Role |
 | --- | --- | --- |
-| Frontend | Next.js App Router + TypeScript | Narration stage, highlighting, keyboard player |
-| API | FastAPI (Python 3.11) | Routes, validation, model lifecycle |
-| Captioning | Salesforce BLIP (`blip-image-captioning-base`) | Image description |
+| Frontend | Next.js App Router + TypeScript PWA | Narration stage, highlighting, keyboard player |
+| API | FastAPI (Python 3.11) | Routes, WebSocket, enqueue |
+| Worker | `inference-worker` | Priority job queue consumer |
+| Captioning | Salesforce BLIP (`blip-image-captioning-base`) | Image description (local/cloud ports) |
 | Visual Q&A | Salesforce BLIP (`blip-vqa-base`) | Session-scoped follow-ups |
 | OCR | Tesseract (optional) | Visible text when clearly present |
-| Web | httpx + BeautifulSoup, Playwright fallback | Structural page segments |
-| TTS | Piper (`en_US-libritts-high`) | One WAV per segment |
-| Storage | SQLite + local filesystem | Sessions, segments, uploads, audio |
-| Orchestration | Docker Compose | Backend + frontend + model caches |
+| Web | SSRF-pinned fetch + BeautifulSoup | Structural page segments |
+| TTS | Piper (`en_US-libritts-high`) | Segment WAV + word timestamps |
+| Storage | Postgres/pgvector + MinIO (+ SQLite in native/tests) | Sessions, RAG chunks, objects |
+| Queue | Redis (memory fallback) | Interactive vs batch jobs |
+| Orchestration | Docker Compose | api, worker, web, postgres, redis, minio |
+
+Docs: [ARCHITECTURE](docs/ARCHITECTURE.md) · [v0 inventory](docs/v0-inventory.md) · [benchmark](reports/benchmark.md) · [ADRs](docs/adr/)
 
 ### Privacy boundary
 
 | Data | Where it goes |
 | --- | --- |
-| Uploaded images | Local backend only (`backend/storage/uploads`) |
+| Uploaded images | Local backend only (`backend/storage/uploads`) in local mode |
 | Model weights | Downloaded once, cached locally |
-| Webpage URL | Fetched by the backend (only outbound runtime call) |
+| Webpage URL | Fetched by the backend (only outbound runtime call in local mode) |
 | Generated audio | Written locally, served from `/media` |
 
 More detail: [PRD](docs/PRD.md) · [TRD](docs/TRD.md) · [UX & accessibility](docs/UX_ACCESSIBILITY.md)
@@ -118,14 +124,14 @@ More detail: [PRD](docs/PRD.md) · [TRD](docs/TRD.md) · [UX & accessibility](do
 
 ## Quick start (Docker)
 
-Requires Docker Desktop with Linux containers.
+Requires Docker Desktop with Linux containers. Ensure ports `3000`, `8000`, and `6379` are free.
 
 ```bash
 # 1) Build
 docker compose build
 
 # 2) Warm model caches (first run ~1–2 GB)
-docker compose run --rm -e LOAD_MODELS_ON_STARTUP=0 backend \
+docker compose run --rm -e LOAD_MODELS_ON_STARTUP=0 api \
   python /scripts/warm_models.py --piper-dir /models/piper
 
 # 3) Start
@@ -136,39 +142,63 @@ Then open [http://localhost:3000](http://localhost:3000) — API health: [http:/
 
 Demo webpage fixture: `fixture:simple_article.html` (see UI hint).
 
-Host-side warm-up (Python 3.11/3.12 — not 3.14):
-
-```bash
-cd backend
-pip install -r requirements.txt
-python ../scripts/warm_models.py --piper-dir ../piper_voices
-```
-
 ---
 
 ## Native fallback
 
-Python **3.11 or 3.12** (not 3.14).
+Python **3.11 or 3.12** (not 3.14). Piper TTS wheels may be unavailable on some Windows setups; the API still starts and falls back to silent WAV placeholders until Piper is installed.
+
+### PowerShell (Windows)
+
+```powershell
+cd backend
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install -r requirements.txt
+# If piper-tts fails on Windows, continue without it (silent TTS fallback).
+
+$env:AUDIO_DIR = "storage/audio"
+$env:PIPER_VOICE_DIR = "../piper_voices"
+$env:DATABASE_URL = "sqlite:///./storage/narrator.db"
+$env:DATA_DIR = "../data"
+$env:LOAD_MODELS_ON_STARTUP = "1"
+$env:RUNTIME_MODE = "local"
+python ../scripts/warm_models.py --piper-dir ../piper_voices
+uvicorn app.main:app --reload --port 8000
+```
+
+```powershell
+# Other terminal
+cd frontend
+npm install
+$env:NEXT_PUBLIC_API_URL = "http://localhost:8000"
+npm run dev
+```
+
+### Bash (macOS / Linux)
 
 ```bash
 # Backend
 cd backend
-python -m venv .venv
-# Windows: .venv\Scripts\activate
+python3.12 -m venv .venv
 source .venv/bin/activate
+pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements.txt
 playwright install chromium
-set AUDIO_DIR=storage/audio
-set PIPER_VOICE_DIR=../piper_voices
-set DATABASE_URL=sqlite:///./storage/narrator.db
-set DATA_DIR=../data
-set LOAD_MODELS_ON_STARTUP=1
+export AUDIO_DIR=storage/audio
+export PIPER_VOICE_DIR=../piper_voices
+export DATABASE_URL=sqlite:///./storage/narrator.db
+export DATA_DIR=../data
+export LOAD_MODELS_ON_STARTUP=1
+export RUNTIME_MODE=local
 python ../scripts/warm_models.py --piper-dir ../piper_voices
 uvicorn app.main:app --reload --port 8000
 
 # Frontend (other terminal)
 cd frontend
 npm install
+export NEXT_PUBLIC_API_URL=http://localhost:8000
 npm run dev
 ```
 
@@ -179,7 +209,7 @@ npm run dev
 ```
 backend/     FastAPI, BLIP, Piper, webpage extractor
 frontend/    Next.js narration stage
-data/        Demo images, HTML fixtures, CSVs
+data/        Demo HTML fixtures, CSVs
 docs/        BRD, PRD, TRD, UX, evaluation, demo script
 scripts/     Model warm-up + evaluation helpers
 demo/        Screenshots — image mode & webpage mode
@@ -191,6 +221,8 @@ demo/        Screenshots — image mode & webpage mode
 
 ```bash
 cd backend
+# Windows PowerShell: $env:PYTHONPATH = "."
+export PYTHONPATH=.
 pytest -q
 ```
 

@@ -6,6 +6,9 @@ export type Segment = {
   start_ms: number;
   end_ms: number;
   order?: number | null;
+  page_number?: number | null;
+  section_id?: string | null;
+  word_timestamps?: { word: string; start_ms: number; end_ms: number }[] | null;
 };
 
 export type ImageNarrateResponse = {
@@ -20,6 +23,8 @@ export type AskResponse = {
   answer: string;
   audio_url: string | null;
   session_id: string;
+  citations?: { section_id?: string | null; page_number?: number | null; text?: string }[] | null;
+  command?: { action: string; target?: string; text?: string } | null;
 };
 
 export type PageNarrateResponse = {
@@ -35,7 +40,22 @@ export type HealthResponse = {
   runtime: string;
   privacy_mode: string;
   models: { name: string; ready: boolean; detail?: string | null }[];
+  queue?: string | null;
 };
+
+export type InferenceMode = "local" | "cloud";
+
+const MODE_KEY = "narrator_inference_mode";
+
+export function getPreferredMode(): InferenceMode {
+  if (typeof window === "undefined") return "local";
+  const v = window.localStorage.getItem(MODE_KEY);
+  return v === "cloud" ? "cloud" : "local";
+}
+
+export function setPreferredMode(mode: InferenceMode) {
+  window.localStorage.setItem(MODE_KEY, mode);
+}
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
@@ -55,9 +75,11 @@ export async function fetchHealth(): Promise<HealthResponse> {
   return res.json();
 }
 
-export async function narrateImage(file: File): Promise<ImageNarrateResponse> {
+export async function narrateImage(file: File, mode: InferenceMode = "local"): Promise<ImageNarrateResponse> {
   const form = new FormData();
   form.append("image", file);
+  form.append("inference_mode", mode);
+  form.append("sync", "true");
   const res = await fetch(`${API_BASE}/api/narrate/image`, {
     method: "POST",
     body: form,
@@ -87,11 +109,11 @@ export async function askImage(sessionId: string, question: string): Promise<Ask
   return { ...data, audio_url: mediaUrl(data.audio_url) };
 }
 
-export async function narratePage(url: string): Promise<PageNarrateResponse> {
+export async function narratePage(url: string, mode: InferenceMode = "local"): Promise<PageNarrateResponse> {
   const res = await fetch(`${API_BASE}/api/narrate/page`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ url }),
+    body: JSON.stringify({ url, inference_mode: mode }),
   });
   if (!res.ok) {
     const detail = await res.text();

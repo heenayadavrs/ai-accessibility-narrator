@@ -1,148 +1,118 @@
 from __future__ import annotations
 
-import shutil
 import time
 from pathlib import Path
-from uuid import uuid4
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, UploadFile
 from sqlalchemy.orm import Session
 
-from app.config import get_settings
-from app.db import NarrationSegment, NarrationSession, QATurn, SegmentType, SourceType, get_db
-from app.runtime import get_captioner, get_tts, get_vqa
-from app.schemas import AskRequest, AskResponse, ImageNarrateResponse, SegmentOut
-from app.services.ocr import extract_text
-from app.services.segmentation import split_sentences
+from app.db.models import SourceType
+from app.db.session import get_db
+from app.errors import AppError
+from app.ingest.uploads import save_upload
+from app.narration.pipeline import NarrationPipeline
+from app.queue.jobs import get_queue
+from app.schemas import AskRequest, AskResponse, ImageNarrateResponse, JobOut, SegmentOut
+from app.sessions.service import SessionService
 
 router = APIRouter(tags=["image"])
-
-
-def _audio_url(path: Path | None) -> str | None:
-    if path is None:
-        return None
-    return f"/media/{path.name}"
 
 
 @router.post("/api/narrate/image", response_model=ImageNarrateResponse)
 async def narrate_image(
     image: UploadFile = File(...),
+    inference_mode: str | None = Form(None),
+    user_id: str | None = Form(None),
+    sync: bool = Form(True),
     db: Session = Depends(get_db),
 ) -> ImageNarrateResponse:
-    settings = get_settings()
     if not image.content_type or not image.content_type.startswith("image/"):
-        raise HTTPException(status_code=400, detail="File must be an image")
-
+        raise AppError("invalid_image", "File must be an image", status_code=400)
     started = time.perf_counter()
-    session_id = str(uuid4())
-    suffix = Path(image.filename or "upload.png").suffix or ".png"
-    upload_path = settings.upload_dir / f"{session_id}{suffix}"
-    with upload_path.open("wb") as out:
-        shutil.copyfileobj(image.file, out)
-
-    try:
-        captioner = get_captioner()
-        tts = get_tts()
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-    caption = captioner.caption(upload_path)
-    ocr_text = extract_text(upload_path)
-    if ocr_text and len(ocr_text) > 8:
-        # Append a conservative OCR note only when text is clearly present.
-        caption = f"{caption.rstrip('.')} Visible text includes: {ocr_text[:200]}."
-        if not caption[0].isupper():
-            caption = caption[0].upper() + caption[1:]
-    elif caption and not caption[0].isupper():
-        caption = caption[0].upper() + caption[1:]
-
-    sentences = split_sentences(caption) or [caption]
-    session = NarrationSession(
-        id=session_id,
+    path = save_upload(image, user_id=user_id)
+    sessions = SessionService(db)
+    session = sessions.create(
         source_type=SourceType.image,
-        source_ref=str(upload_path),
-        privacy_mode="local",
-        caption=caption,
+        source_ref=str(path),
+        user_id=user_id,
+        inference_mode=inference_mode,
     )
-    db.add(session)
-
-    segments_out: list[SegmentOut] = []
-    cursor_ms = 0
-    for idx, sentence in enumerate(sentences):
-        audio_path, _, duration_ms = tts.synthesize(sentence, session_id=session_id)
-        start_ms = cursor_ms
-        end_ms = cursor_ms + duration_ms
-        cursor_ms = end_ms
-        seg = NarrationSegment(
-            session_id=session_id,
-            ordinal=idx,
-            segment_type=SegmentType.caption,
-            text=sentence,
-            audio_path=str(audio_path),
-            start_ms=start_ms,
-            end_ms=end_ms,
+    queue = get_queue()
+    job = queue.enqueue(
+        session_id=session.id,
+        job_type="narrate_image",
+        payload={"image_path": str(path)},
+        priority="interactive",
+    )
+    if sync:
+        # Process inline for MVP UX; worker also consumes the same queue in compose.
+        pipeline = NarrationPipeline(db, queue)
+        result = pipeline.process_job(job)
+        job.status = "completed"
+        job.result = result
+        job.progress = 1.0
+        queue.update(job)
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        return ImageNarrateResponse(
+            session_id=session.id,
+            caption=result.get("caption", ""),
+            segments=[SegmentOut(**s) for s in result.get("segments", [])],
+            runtime=result.get("runtime", session.inference_mode),
+            latency_ms=latency_ms,
+            job_id=job.id,
         )
-        db.add(seg)
-        segments_out.append(
-            SegmentOut(
-                index=idx,
-                type="caption",
-                text=sentence,
-                audio_url=_audio_url(audio_path),
-                start_ms=start_ms,
-                end_ms=end_ms,
-                order=idx + 1,
-            )
-        )
-
-    db.commit()
-    latency_ms = int((time.perf_counter() - started) * 1000)
     return ImageNarrateResponse(
-        session_id=session_id,
-        caption=caption,
-        segments=segments_out,
-        runtime="local",
-        latency_ms=latency_ms,
+        session_id=session.id,
+        caption="",
+        segments=[],
+        runtime=session.inference_mode,
+        job_id=job.id,
     )
 
 
 @router.post("/api/narrate/image/ask", response_model=AskResponse)
 async def ask_about_image(body: AskRequest, db: Session = Depends(get_db)) -> AskResponse:
-    session = db.get(NarrationSession, body.session_id)
-    if session is None or session.source_type != SourceType.image:
-        raise HTTPException(status_code=404, detail="Image session not found")
-    image_path = Path(session.source_ref)
-    if not image_path.exists():
-        raise HTTPException(status_code=404, detail="Session image file missing")
-
-    try:
-        vqa = get_vqa()
-        tts = get_tts()
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-    answer = vqa.ask(image_path, body.question.strip())
-    audio_path, _, _ = tts.synthesize(answer, session_id=session.id)
-    turn = QATurn(
+    sessions = SessionService(db)
+    session = sessions.get(body.session_id)
+    if session is None:
+        raise AppError("not_found", "Image session not found", status_code=404)
+    queue = get_queue()
+    job = queue.enqueue(
         session_id=session.id,
-        question=body.question.strip(),
-        answer=answer,
-        audio_path=str(audio_path),
+        job_type="ask",
+        payload={"question": body.question.strip()},
+        priority="interactive",
     )
-    db.add(turn)
-
-    # Also append an answer segment for optional read-along of the answer.
-    next_ordinal = len(session.segments)
-    db.add(
-        NarrationSegment(
+    result = NarrationPipeline(db, queue).process_job(job)
+    job.status = "completed"
+    job.result = result
+    queue.update(job)
+    if result.get("command") and result["command"].get("action") != "ask":
+        return AskResponse(
+            answer="",
+            audio_url=None,
             session_id=session.id,
-            ordinal=next_ordinal,
-            segment_type=SegmentType.answer,
-            text=answer,
-            audio_path=str(audio_path),
-            start_ms=0,
-            end_ms=0,
+            command=result["command"],
         )
+    return AskResponse(
+        answer=result.get("answer", ""),
+        audio_url=result.get("audio_url"),
+        session_id=session.id,
+        citations=result.get("citations"),
     )
-    db.commit()
-    return AskResponse(answer=answer, audio_url=_audio_url(audio_path), session_id=session.id)
+
+
+@router.get("/api/jobs/{job_id}", response_model=JobOut)
+async def get_job(job_id: str) -> JobOut:
+    job = get_queue().get(job_id)
+    if job is None:
+        raise AppError("not_found", "Job not found", status_code=404)
+    return JobOut(id=job.id, status=job.status, progress=job.progress, result=job.result, error=job.error)
+
+
+@router.post("/api/jobs/{job_id}/cancel")
+async def cancel_job(job_id: str) -> dict:
+    ok = get_queue().cancel(job_id)
+    if not ok:
+        raise AppError("not_found", "Job not found", status_code=404)
+    return {"cancelled": True, "job_id": job_id}

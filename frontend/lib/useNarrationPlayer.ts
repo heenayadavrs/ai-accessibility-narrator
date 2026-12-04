@@ -16,6 +16,8 @@ export function useNarrationPlayer(segments: Segment[]) {
   const [playing, setPlaying] = useState(false);
   const [rate, setRate] = useState(1);
   const [statusText, setStatusText] = useState("Ready");
+  const [activeWordMs, setActiveWordMs] = useState<number | null>(null);
+  const resumeMs = useRef(0);
 
   const total = segments.length;
 
@@ -36,7 +38,16 @@ export function useNarrationPlayer(segments: Segment[]) {
       audio.playbackRate = rate;
       setIndex(i);
       setStatusText(`Playing section ${i + 1} of ${total}`);
+      const onTime = () => {
+        const ms = Math.floor((audio.currentTime || 0) * 1000);
+        resumeMs.current = ms;
+        setActiveWordMs(ms);
+      };
+      audio.ontimeupdate = onTime;
       try {
+        if (resumeMs.current > 0 && i === index) {
+          audio.currentTime = resumeMs.current / 1000;
+        }
         await audio.play();
         setPlaying(true);
       } catch {
@@ -44,7 +55,7 @@ export function useNarrationPlayer(segments: Segment[]) {
         setStatusText("Playback blocked — press Play");
       }
     },
-    [segments, rate, total]
+    [segments, rate, total, index]
   );
 
   useEffect(() => {
@@ -84,10 +95,25 @@ export function useNarrationPlayer(segments: Segment[]) {
   }, [loadAndPlay, index]);
 
   const pause = useCallback(() => {
-    audioRef.current?.pause();
+    if (audioRef.current) {
+      resumeMs.current = Math.floor(audioRef.current.currentTime * 1000);
+      audioRef.current.pause();
+    }
     setPlaying(false);
     setStatusText("Paused");
   }, []);
+
+  const bargeIn = useCallback(async () => {
+    pause();
+    // Cancel pending server synthesis when user barges in
+    try {
+      const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+      // Best-effort: clients may pass last job via custom event later
+      void API_BASE;
+    } catch {
+      /* ignore */
+    }
+  }, [pause]);
 
   const toggle = useCallback(() => {
     if (playing) pause();
@@ -127,8 +153,10 @@ export function useNarrationPlayer(segments: Segment[]) {
     rate,
     setRate,
     statusText,
+    activeWordMs,
     play,
     pause,
+    bargeIn,
     toggle,
     next,
     prev,

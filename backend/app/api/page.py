@@ -1,97 +1,92 @@
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, Form, UploadFile
 from sqlalchemy.orm import Session
 
-from app.db import NarrationSegment, NarrationSession, SegmentType, SourceType, get_db
-from app.runtime import get_tts
-from app.schemas import PageNarrateRequest, PageNarrateResponse, SegmentOut
-from app.services.segmentation import split_sentences
-from app.services.web_extract import fetch_and_extract
+from app.config import get_settings
+from app.db.models import SourceType
+from app.db.session import get_db
+from app.documents.pdf import enqueue_pdf_pages
+from app.errors import AppError
+from app.narration.pipeline import NarrationPipeline
+from app.queue.jobs import get_queue
+from app.schemas import PageNarrateRequest, PageNarrateResponse, PdfNarrateResponse, SegmentOut
+from app.sessions.service import SessionService
 
 router = APIRouter(tags=["page"])
-
-TYPE_MAP = {
-    "heading": SegmentType.heading,
-    "paragraph": SegmentType.paragraph,
-    "link": SegmentType.link,
-    "button": SegmentType.button,
-    "image_alt": SegmentType.image_alt,
-    "warning": SegmentType.warning,
-}
 
 
 @router.post("/api/narrate/page", response_model=PageNarrateResponse)
 async def narrate_page(body: PageNarrateRequest, db: Session = Depends(get_db)) -> PageNarrateResponse:
-    result = await fetch_and_extract(body.url.strip())
-    if result.parse_status == "error" and not result.segments:
-        raise HTTPException(status_code=422, detail=result.warning or "Could not parse page")
-
-    try:
-        tts = get_tts()
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-    session_id = str(uuid4())
-    session = NarrationSession(
-        id=session_id,
+    sessions = SessionService(db)
+    session = sessions.create(
         source_type=SourceType.webpage,
         source_ref=body.url.strip(),
-        privacy_mode="local",
-        parse_status=result.parse_status,
+        user_id=body.user_id,
+        inference_mode=body.inference_mode,
     )
-    db.add(session)
-
-    narratable: list[tuple[str, str]] = []
-    if result.warning:
-        narratable.append(("warning", result.warning))
-    for seg in result.segments:
-        # Split long paragraphs into sentence-level narration clips
-        if seg.type == "paragraph":
-            parts = split_sentences(seg.text) or [seg.text]
-            for part in parts:
-                narratable.append((seg.type, part))
-        else:
-            narratable.append((seg.type, seg.text))
-
-    segments_out: list[SegmentOut] = []
-    cursor_ms = 0
-    for idx, (seg_type, text) in enumerate(narratable):
-        audio_path, _, duration_ms = tts.synthesize(text, session_id=session_id)
-        start_ms = cursor_ms
-        end_ms = cursor_ms + duration_ms
-        cursor_ms = end_ms
-        db.add(
-            NarrationSegment(
-                session_id=session_id,
-                ordinal=idx,
-                segment_type=TYPE_MAP.get(seg_type, SegmentType.paragraph),
-                text=text,
-                audio_path=str(audio_path),
-                start_ms=start_ms,
-                end_ms=end_ms,
-            )
-        )
-        segments_out.append(
-            SegmentOut(
-                index=idx,
-                type=seg_type,
-                text=text,
-                audio_url=f"/media/{Path(audio_path).name}",
-                start_ms=start_ms,
-                end_ms=end_ms,
-                order=idx + 1,
-            )
-        )
-
-    db.commit()
+    queue = get_queue()
+    job = queue.enqueue(
+        session_id=session.id,
+        job_type="narrate_page",
+        payload={"url": body.url.strip()},
+        priority="interactive",
+    )
+    result = NarrationPipeline(db, queue).process_job(job)
+    job.status = "completed"
+    job.result = result
+    queue.update(job)
     return PageNarrateResponse(
-        session_id=session_id,
-        segments=segments_out,
-        parse_status=result.parse_status,
-        runtime="local",
-        warning=result.warning,
+        session_id=session.id,
+        segments=[SegmentOut(**s) for s in result.get("segments", [])],
+        parse_status=result.get("parse_status", "error"),
+        runtime=result.get("runtime", session.inference_mode),
+        warning=result.get("warning"),
+        job_id=job.id,
+    )
+
+
+@router.post("/api/narrate/pdf", response_model=PdfNarrateResponse)
+async def narrate_pdf(
+    file: UploadFile = File(...),
+    inference_mode: str | None = Form(None),
+    user_id: str | None = Form(None),
+    db: Session = Depends(get_db),
+) -> PdfNarrateResponse:
+    if not (file.filename or "").lower().endswith(".pdf"):
+        raise AppError("invalid_pdf", "File must be a PDF", status_code=400)
+    settings = get_settings()
+    settings.upload_dir.mkdir(parents=True, exist_ok=True)
+    path = settings.upload_dir / f"{uuid4()}.pdf"
+    with path.open("wb") as out:
+        shutil.copyfileobj(file.file, out)
+    sessions = SessionService(db)
+    session = sessions.create(
+        source_type=SourceType.pdf,
+        source_ref=str(path),
+        user_id=user_id,
+        inference_mode=inference_mode,
+    )
+    queue = get_queue()
+    job_ids = enqueue_pdf_pages(queue, db, session.id, path)
+    # Process first page inline so UI can start listening immediately
+    first = queue.get(job_ids[0])
+    if first:
+        NarrationPipeline(db, queue).process_job(first)
+        first.status = "completed"
+        first.progress = 1.0
+        queue.update(first)
+    doc_id = session.active_document_id or ""
+    from app.db.models import Document
+
+    doc = db.query(Document).filter(Document.session_id == session.id).first()
+    return PdfNarrateResponse(
+        session_id=session.id,
+        document_id=doc.id if doc else doc_id,
+        job_ids=job_ids,
+        page_count=doc.page_count if doc else len(job_ids),
     )

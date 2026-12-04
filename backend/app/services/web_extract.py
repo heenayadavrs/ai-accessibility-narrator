@@ -32,37 +32,10 @@ class ExtractionResult:
 
 def is_safe_url(url: str) -> tuple[bool, str]:
     """SSRF guard: http/https only; reject private/loopback/link-local resolved IPs."""
-    try:
-        parsed = urlparse(url)
-    except Exception:  # noqa: BLE001
-        return False, "Invalid URL"
-    if parsed.scheme not in {"http", "https"}:
-        return False, "Only http and https URLs are allowed"
-    if not parsed.hostname:
-        return False, "URL must include a hostname"
-    host = parsed.hostname
-    if host in {"localhost", "metadata", "metadata.google.internal"}:
-        return False, "Hostname is not allowed"
-    try:
-        infos = socket.getaddrinfo(host, None)
-    except socket.gaierror:
-        return False, "Could not resolve hostname"
-    for info in infos:
-        ip_str = info[4][0]
-        try:
-            ip = ipaddress.ip_address(ip_str)
-        except ValueError:
-            continue
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_reserved
-            or ip.is_multicast
-            or ip.is_unspecified
-        ):
-            return False, "Resolved address is not publicly routable"
-    return True, "ok"
+    from app.documents.ssrf import validate_and_resolve
+
+    target, reason = validate_and_resolve(url)
+    return (target is not None, reason)
 
 
 def extract_from_html(html: str, source_hint: str = "") -> ExtractionResult:

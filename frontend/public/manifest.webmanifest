@@ -1,0 +1,18 @@
+{
+  "name": "AI Accessibility Narrator",
+  "short_name": "Narrator",
+  "description": "Private, local, audio-first companion for images and pages",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f1419",
+  "theme_color": "#0f1419",
+  "lang": "en",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

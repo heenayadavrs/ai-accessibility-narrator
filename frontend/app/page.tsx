@@ -1,14 +1,22 @@
 "use client";
 
-import { FormEvent, useMemo, useState } from "react";
+import { FormEvent, useEffect, useMemo, useState } from "react";
 import { AskBox } from "@/components/AskBox";
 import { DropZone } from "@/components/DropZone";
 import { ImpairmentPreview, previewFilterClass, type PreviewMode } from "@/components/ImpairmentPreview";
 import { NarrationStage } from "@/components/NarrationStage";
 import { PlayerControls } from "@/components/PlayerControls";
 import { PrivacyPanel } from "@/components/PrivacyPanel";
-import { askImage, narrateImage, narratePage, type Segment } from "@/lib/api";
+import {
+  askImage,
+  getPreferredMode,
+  narrateImage,
+  narratePage,
+  type InferenceMode,
+  type Segment,
+} from "@/lib/api";
 import { useNarrationPlayer } from "@/lib/useNarrationPlayer";
+import { useSessionSocket } from "@/lib/useSessionSocket";
 
 type Mode = "image" | "webpage";
 
@@ -25,9 +33,37 @@ export default function HomePage() {
   const [answerAudio, setAnswerAudio] = useState<string | null>(null);
   const [latency, setLatency] = useState<number | null>(null);
   const [parseStatus, setParseStatus] = useState<string | null>(null);
+  const [inferenceMode, setInferenceMode] = useState<InferenceMode>("local");
 
   const player = useNarrationPlayer(segments);
   const filterClass = useMemo(() => previewFilterClass(previewMode), [previewMode]);
+  const socket = useSessionSocket(sessionId);
+
+  useEffect(() => {
+    setInferenceMode(getPreferredMode());
+  }, []);
+
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      // Avoid clashing with screen-reader keys (don't bind Insert, arrows alone, etc.)
+      if (e.altKey && e.key === " ") {
+        e.preventDefault();
+        player.toggle();
+      } else if (e.altKey && e.key === "n") {
+        e.preventDefault();
+        player.next();
+      } else if (e.altKey && e.key === "p") {
+        e.preventDefault();
+        player.prev();
+      } else if (e.key === "Escape") {
+        player.bargeIn();
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [player.toggle, player.next, player.prev, player.bargeIn, player.play, player.pause]);
 
   async function onImage(file: File) {
     setError(null);
@@ -38,7 +74,7 @@ export default function HomePage() {
     const url = URL.createObjectURL(file);
     setPreviewUrl(url);
     try {
-      const res = await narrateImage(file);
+      const res = await narrateImage(file, inferenceMode);
       setSessionId(res.session_id);
       setSegments(res.segments);
       setLatency(res.latency_ms ?? null);
@@ -54,9 +90,32 @@ export default function HomePage() {
   async function onAsk(question: string) {
     if (!sessionId) return;
     setError(null);
+    player.bargeIn();
     const res = await askImage(sessionId, question);
+    if (res.command && res.command.action !== "ask") {
+      if (res.command.action === "next") player.next();
+      else if (res.command.action === "previous") player.prev();
+      else if (res.command.action === "repeat") player.play();
+      else if (res.command.action === "pause" || res.command.action === "stop") player.pause();
+      else if (res.command.action === "jump" && res.command.target) {
+        const idx = segments.findIndex(
+          (s) =>
+            (s.section_id && s.section_id.includes(res.command!.target!)) ||
+            s.text.toLowerCase().includes(res.command!.target!.toLowerCase())
+        );
+        if (idx >= 0) {
+          const el = document.getElementById(`section-${segments[idx].section_id}`);
+          el?.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+      }
+      return;
+    }
     setAnswer(res.answer);
     setAnswerAudio(res.audio_url);
+    if (res.citations?.[0]?.section_id) {
+      const el = document.getElementById(`section-${res.citations[0].section_id}`);
+      el?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
   }
 
   async function onReadPage(e: FormEvent) {
@@ -68,7 +127,7 @@ export default function HomePage() {
     setSessionId(null);
     setPreviewUrl(null);
     try {
-      const res = await narratePage(pageUrl.trim());
+      const res = await narratePage(pageUrl.trim(), inferenceMode);
       setSessionId(res.session_id);
       setSegments(res.segments);
       setParseStatus(res.parse_status);
@@ -125,8 +184,11 @@ export default function HomePage() {
               <span aria-hidden="true">↗</span> Webpage
             </button>
           </div>
-          <PrivacyPanel />
+          <PrivacyPanel onModeChange={setInferenceMode} />
         </div>
+        <p className="sr-only" aria-live="polite">
+          Live connection {socket.status}
+        </p>
 
         <div className="workspace">
           <div className="source-column">
@@ -210,6 +272,7 @@ export default function HomePage() {
               segments={segments}
               currentIndex={player.index}
               title={mode === "webpage" ? "Structured webpage reading" : "Visual description"}
+              activeWordMs={player.activeWordMs}
             />
 
             <PlayerControls
